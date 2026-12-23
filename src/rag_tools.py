@@ -4,8 +4,10 @@ RAGツールモジュール
 MCPサーバーに登録するRAG関連ツールを提供します。
 """
 
+import json
 import os
 import re
+import threading
 import unicodedata
 
 from typing import Dict, Any
@@ -418,7 +420,7 @@ def register_rag_tools(server, rag_service: RAGService):
     # 検索ツールの登録
     server.register_tool(
         name="search",
-        description="ハイブリッド検索（ベクトル + キーワード、rerank）を行います",
+        description="ハイブリッド検索（ベクトル + キーワード、rerank）を行います。既定は構造化JSON返却、scopeで通常文書/セッションログ/両方を選べます",
         input_schema={
             "type": "object",
             "properties": {
@@ -459,6 +461,18 @@ def register_rag_tools(server, rag_service: RAGService):
                     "type": "integer",
                     "description": "同一ファイルから返す最大ヒット数（デフォルト: 2、0=無制限）",
                     "default": 2,
+                },
+                "response_format": {
+                    "type": "string",
+                    "enum": ["json", "text"],
+                    "description": "返却形式。json=構造化JSON（既定、contentはチャンク全文）、text=従来のコンパクト/詳細テキスト",
+                    "default": "json",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["docs", "sessions", "both"],
+                    "description": "検索対象。docs=通常文書(ragdb,既定)、sessions=会話ログ(ragdb_sessions)、both=両方を統合してrerankスコア順",
+                    "default": "docs",
                 },
             },
             "required": ["query"],
@@ -513,6 +527,64 @@ def register_rag_tools(server, rag_service: RAGService):
     )
 
 
+_SESSIONS_LOCK = threading.Lock()
+
+
+def _get_sessions_service(rag_service: RAGService) -> RAGService:
+    """会話ログ索引（別DB ragdb_sessions）への検索サービスを遅延生成する。"""
+    svc = getattr(rag_service, "_sessions_service", None)
+    if svc is not None:
+        return svc
+    with _SESSIONS_LOCK:
+        svc = getattr(rag_service, "_sessions_service", None)
+        if svc is None:
+            params = dict(rag_service.vector_database.connection_params)
+            params["database"] = os.getenv("POSTGRES_SESSIONS_DB", "ragdb_sessions")
+            svc = RAGService(
+                rag_service.document_processor, rag_service.embedding_generator,
+                VectorDatabase(params), initialize=False,
+            )
+            rag_service._sessions_service = svc
+    return svc
+
+
+def _json_search_payload(query: str, results: list, scope: str, warnings: list) -> Dict[str, Any]:
+    def num(v):
+        return round(float(v), 6) if isinstance(v, (int, float)) else None
+
+    items = []
+    for i, r in enumerate(results, 1):
+        md = r.get("metadata") or {}
+        if isinstance(md, str):
+            try:
+                md = json.loads(md)
+            except Exception:
+                md = {}
+        items.append({
+            "rank": i,
+            "corpus": r.get("corpus", "docs"),
+            "document_id": r.get("document_id"),
+            "file": os.path.basename(r.get("file_path") or ""),
+            "file_path": r.get("file_path"),
+            "source": r.get("original_file_path") or md.get("original_file_path") or "",
+            "heading": r.get("heading") or md.get("heading") or "",
+            "chunk_index": r.get("chunk_index"),
+            "is_context": bool(r.get("is_context", False)),
+            "is_full_document": bool(r.get("is_full_document", False)),
+            "similarity": num(r.get("similarity")),
+            "rerank_score": num(r.get("rerank_score")),
+            "rrf_score": num(r.get("rrf_score")),
+            "keyword_score": num(r.get("keyword_score")),
+            "vector_rank": r.get("vector_rank"),
+            "keyword_rank": r.get("keyword_rank"),
+            "content": r.get("content") or "",
+        })
+    payload: Dict[str, Any] = {"query": query, "scope": scope, "count": len(items), "results": items}
+    if warnings:
+        payload["warnings"] = warnings
+    return payload
+
+
 def search_handler(params: Dict[str, Any], rag_service: RAGService) -> Dict[str, Any]:
     """
     ベクトル検索を行うハンドラ関数
@@ -540,6 +612,11 @@ def search_handler(params: Dict[str, Any], rag_service: RAGService) -> Dict[str,
         max_per_file = int(params.get("max_per_file", 2))
     except (TypeError, ValueError):
         max_per_file = 2
+    response_format = str(params.get("response_format") or "json").lower()
+    scope = str(params.get("scope") or "docs").lower()
+
+    if response_format not in ("json", "text") or scope not in ("docs", "sessions", "both"):
+        return {"content": [{"type": "text", "text": "エラー: response_formatはjson/text、scopeはdocs/sessions/bothを指定してください"}], "isError": True}
 
     if not query:
         return {
@@ -552,30 +629,62 @@ def search_handler(params: Dict[str, Any], rag_service: RAGService) -> Dict[str,
             "isError": True,
         }
 
-    # compact は本文だけを軽く返すので前後文脈は取得しない
-    with_context = with_context and not compact
+    # text の compact は本文だけを軽く返すので前後文脈は取得しない。
+    # json は既定でヒットのみ、with_context を明示したときだけ前後文脈も含める。
+    if response_format == "text":
+        with_context = with_context and not compact
+    else:
+        with_context = bool(params.get("with_context", False))
 
     try:
-        # ドキュメント数を確認
-        doc_count = rag_service.get_document_count()
-        if doc_count == 0:
-            return {
-                "content": [
-                    {
-                        "type": "text",
-                        "text": "インデックスにドキュメントが存在しません。CLIコマンド `python -m src.cli index` を使用してドキュメントをインデックス化してください。",
-                    }
-                ],
-                "isError": True,
-            }
+        results: list = []
+        warnings: list = []
+        if scope in ("docs", "both"):
+            doc_count = rag_service.get_document_count()
+            if doc_count == 0 and scope == "docs":
+                return {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "インデックスにドキュメントが存在しません。CLIコマンド `python -m src.cli index` を使用してドキュメントをインデックス化してください。",
+                        }
+                    ],
+                    "isError": True,
+                }
+            if doc_count > 0:
+                dres = rag_service.search(
+                    query, limit, with_context, context_size, full_document,
+                    path=path, max_per_file=max_per_file,
+                )
+                for r in dres:
+                    r["corpus"] = "docs"
+                results.extend(dres)
+        if scope in ("sessions", "both"):
+            try:
+                ss = _get_sessions_service(rag_service)
+                sres = ss.search(
+                    query, limit, with_context, context_size, full_document,
+                    path=path, max_per_file=max_per_file,
+                )
+                for r in sres:
+                    r["corpus"] = "sessions"
+                results.extend(sres)
+            except Exception as e:
+                if scope == "sessions":
+                    raise
+                warnings.append(f"sessions検索に失敗（docsのみ返却）: {e}")
 
-        # 検索を実行（前後のチャンクも取得、ドキュメント全体も取得）
-        results = rag_service.search(
-            query, limit, with_context, context_size, full_document,
-            path=path, max_per_file=max_per_file,
-        )
+        if scope == "both" and results:
+            def _sort_score(r):
+                rr = r.get("rerank_score")
+                return rr if isinstance(rr, (int, float)) else (r.get("similarity") or 0.0)
+            results.sort(key=_sort_score, reverse=True)
+            results = RAGService._diversify(results, limit, max_per_file)
 
         if not results:
+            if response_format == "json":
+                payload = _json_search_payload(query, [], scope, warnings)
+                return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]}
             return {
                 "content": [
                     {
@@ -584,6 +693,10 @@ def search_handler(params: Dict[str, Any], rag_service: RAGService) -> Dict[str,
                     }
                 ]
             }
+
+        if response_format == "json":
+            payload = _json_search_payload(query, results, scope, warnings)
+            return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]}
 
         if compact:
             # compact モードの出力（1件300字・スコア付き）

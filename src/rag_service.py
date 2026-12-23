@@ -35,7 +35,8 @@ class RAGService:
     """
 
     def __init__(
-        self, document_processor: DocumentProcessor, embedding_generator: EmbeddingGenerator, vector_database: VectorDatabase
+        self, document_processor: DocumentProcessor, embedding_generator: EmbeddingGenerator, vector_database: VectorDatabase,
+        initialize: bool = True,
     ):
         """
         RAGServiceのコンストラクタ
@@ -54,12 +55,13 @@ class RAGService:
         self.embedding_generator = embedding_generator
         self.vector_database = vector_database
 
-        # データベースの初期化
-        try:
-            self.vector_database.initialize_database()
-        except Exception as e:
-            self.logger.error(f"データベースの初期化に失敗しました: {str(e)}")
-            raise
+        # データベースの初期化（2つ目の索引など、既存DBへ遅延接続する場合は省略）
+        if initialize:
+            try:
+                self.vector_database.initialize_database()
+            except Exception as e:
+                self.logger.error(f"データベースの初期化に失敗しました: {str(e)}")
+                raise
 
     def index_documents(
         self,
@@ -183,7 +185,8 @@ class RAGService:
                path: str | None = None, max_per_file: int = 2) -> List[Dict[str, Any]]:
         """キャッシュ付き検索。同一条件の再検索は TTL 内なら即答する。"""
         ttl = float(os.getenv("RAG_CACHE_TTL", "300") or 0)
-        key = (query, limit, with_context, context_size, full_document, path or "",
+        key = (self.vector_database.connection_params.get("database", ""), query, limit,
+               with_context, context_size, full_document, path or "",
                max_per_file, os.getenv("RERANK_CANDIDATES", ""), os.getenv("RERANK_TEXT_CHARS", ""),
                os.getenv("RAG_HYBRID_ENABLED", "1"))
         if ttl > 0:
