@@ -111,9 +111,12 @@ class DocumentProcessor:
             self.logger.error(f"ファイル '{file_path}' のマークダウン変換に失敗しました: {str(e)}")
             raise
 
-    def split_into_chunks(self, text: str, chunk_size: int = 500, overlap: int = 100) -> List[str]:
+    def split_into_chunks(self, text: str, chunk_size: int = 1000, overlap: int = 200) -> List[str]:
         """
         テキストをチャンクに分割します。
+
+        改行/句点は chunk_size の窓の中で探す（窓の外へ伸ばさない）ので、
+        長大な1行があってもチャンクが肥大化しない。
 
         Args:
             text: 分割するテキスト
@@ -125,34 +128,75 @@ class DocumentProcessor:
         """
         if not text:
             return []
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be > 0")
+        overlap = max(0, min(overlap, chunk_size - 1))
 
-        chunks = []
+        chunks: List[str] = []
         start = 0
-        text_length = len(text)
-
-        while start < text_length:
-            end = min(start + chunk_size, text_length)
-
-            # 文の途中で切らないように調整
-            if end < text_length:
-                # 次の改行または句点を探す
-                next_newline = text.find("\n", end)
-                next_period = text.find("。", end)
-
-                if next_newline != -1 and (next_period == -1 or next_newline < next_period):
-                    end = next_newline + 1  # 改行を含める
-                elif next_period != -1:
-                    end = next_period + 1  # 句点を含める
-
-            chunks.append(text[start:end])
-            start = end - overlap if end - overlap > start else end
-
-            # 終了条件
-            if start >= text_length:
+        n = len(text)
+        while start < n:
+            end = min(start + chunk_size, n)
+            if end < n:
+                lo = start + max(1, chunk_size // 2)
+                window = text[lo:end]
+                cut = max(window.rfind("\n"), window.rfind("。"))
+                if cut >= 0:
+                    end = lo + cut + 1
+            piece = text[start:end].strip()
+            if piece:
+                chunks.append(piece)
+            if end >= n:
                 break
+            nxt = end - overlap
+            start = nxt if nxt > start else end
 
         self.logger.info(f"テキストを {len(chunks)} チャンクに分割しました")
         return chunks
+
+    def split_markdown_into_chunks(
+        self, text: str, chunk_size: int = 1000, overlap: int = 200
+    ) -> List[Dict[str, str]]:
+        """Markdown を見出し階層で分割し、各チャンクにパンくず（見出しパス）を付ける。"""
+        import re
+
+        if not text:
+            return []
+        heading_re = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+        stack: List[tuple[int, str]] = []
+        sections: List[tuple[str, str]] = []
+        cur_parts: List[str] = []
+
+        def flush() -> None:
+            body = "".join(cur_parts).strip()
+            if body:
+                sections.append((" > ".join(t for _, t in stack), body))
+            cur_parts.clear()
+
+        for line in text.splitlines(keepends=True):
+            m = heading_re.match(line.rstrip("\r\n"))
+            if m:
+                flush()
+                level = len(m.group(1))
+                title = m.group(2).strip()[:80]
+                stack = [(lv, t) for lv, t in stack if lv < level]
+                stack.append((level, title))
+            else:
+                cur_parts.append(line)
+        flush()
+
+        if not sections:
+            sections = [("", text)]
+
+        out: List[Dict[str, str]] = []
+        for crumb, body in sections:
+            prefix = f"[{crumb}]\n" if crumb else ""
+            budget = max(200, chunk_size - len(prefix))
+            for piece in self.split_into_chunks(body, budget, overlap):
+                out.append({"content": (prefix + piece).strip(), "heading": crumb})
+
+        self.logger.info(f"Markdown を {len(out)} チャンク（見出しパンくず付き）に分割しました")
+        return out
 
     def calculate_file_hash(self, file_path: str) -> str:
         """
@@ -231,8 +275,21 @@ class DocumentProcessor:
         except Exception as e:
             self.logger.error(f"ファイルレジストリの保存に失敗しました: {str(e)}")
 
+    def _processed_target(self, file_path: str, processed_dir: str):
+        """原稿ファイル → (dir_suffix, processed_file_name, processed_file_path)。
+
+        process_file と差分索引の「既存行の削除」で同じ名前解決を使うための共通化。
+        ここがずれると削除対象を取り違えるので、両者は必ずこの関数を通す。
+        """
+        file_path_obj = Path(file_path)
+        relative_path = file_path_obj.relative_to(Path(file_path_obj.parts[0]) / Path(file_path_obj.parts[1]))
+        parent_dirs = relative_path.parent.parts
+        dir_suffix = "_".join(parent_dirs) if parent_dirs else ""
+        processed_file_name = f"{file_path_obj.stem}{('_' + dir_suffix) if dir_suffix else ''}.md"
+        return dir_suffix, processed_file_name, Path(processed_dir) / processed_file_name
+
     def process_file(
-        self, file_path: str, processed_dir: str, chunk_size: int = 500, overlap: int = 100
+        self, file_path: str, processed_dir: str, chunk_size: int = 1000, overlap: int = 200
     ) -> List[Dict[str, Any]]:
         """
         ファイルを処理します。
@@ -254,15 +311,7 @@ class DocumentProcessor:
 
             # ファイルパスからディレクトリ構造を取得
             file_path_obj = Path(file_path)
-            relative_path = file_path_obj.relative_to(Path(file_path_obj.parts[0]) / Path(file_path_obj.parts[1]))
-            parent_dirs = relative_path.parent.parts
-
-            # ディレクトリ名をサフィックスとして使用
-            dir_suffix = "_".join(parent_dirs) if parent_dirs else ""
-
-            # 処理済みファイル名を生成
-            processed_file_name = f"{file_path_obj.stem}{('_' + dir_suffix) if dir_suffix else ''}.md"
-            processed_file_path = Path(processed_dir) / processed_file_name
+            dir_suffix, processed_file_name, processed_file_path = self._processed_target(file_path, processed_dir)
 
             # 処理済みディレクトリが存在しない場合は作成
             os.makedirs(Path(processed_dir), exist_ok=True)
@@ -273,17 +322,20 @@ class DocumentProcessor:
 
             self.logger.info(f"処理済みファイルを保存しました: {processed_file_path}")
 
-            # チャンクに分割
-            chunks = self.split_into_chunks(content, chunk_size, overlap)
+            # チャンクに分割（Markdown は見出し階層を保つ）
+            if file_path_obj.suffix.lower() in {".md", ".markdown"}:
+                raw_chunks = self.split_markdown_into_chunks(content, chunk_size, overlap)
+            else:
+                raw_chunks = [{"content": c, "heading": ""} for c in self.split_into_chunks(content, chunk_size, overlap)]
 
             # 結果を作成
             results = []
-            for i, chunk in enumerate(chunks):
+            for i, chunk in enumerate(raw_chunks):
                 document_id = f"{processed_file_name}_{i}"
                 results.append(
                     {
                         "document_id": document_id,
-                        "content": chunk,
+                        "content": chunk["content"],
                         "file_path": str(processed_file_path),
                         "original_file_path": file_path,
                         "chunk_index": i,
@@ -291,6 +343,7 @@ class DocumentProcessor:
                             "file_name": file_path_obj.name,
                             "directory": str(file_path_obj.parent),
                             "directory_suffix": dir_suffix,
+                            "heading": chunk.get("heading", ""),
                         },
                     }
                 )
@@ -303,7 +356,7 @@ class DocumentProcessor:
             raise
 
     def process_directory(
-        self, source_dir: str, processed_dir: str, chunk_size: int = 500, overlap: int = 100, incremental: bool = False
+        self, source_dir: str, processed_dir: str, chunk_size: int = 1000, overlap: int = 200, incremental: bool = False
     ) -> List[Dict[str, Any]]:
         """
         ディレクトリ内のファイルを処理します。
@@ -334,6 +387,11 @@ class DocumentProcessor:
         files = []
         for ext in all_extensions:
             files.extend(list(source_directory.glob(f"**/*{ext}")))
+        # minimal: 生セッションログ(session_*)は RAG 索引から除外（層②の session_search/LCM が担当）。別の除外対象が要るなら prefix を増やす
+        if os.environ.get("RAG_ALLOW_SESSION") != "1":
+            files = [f for f in files if not f.name.startswith("session_")]
+        # minimal: ドットディレクトリ配下（.Trash-1000 等）は索引しない。実体を消しても行が残り死にパスになる（2026-10-07 に252行を削除）
+        files = [f for f in files if not any(part.startswith(".") for part in f.parts)]
 
         self.logger.info(f"ディレクトリ '{source_dir}' 内に {len(files)} 個のファイルが見つかりました")
 

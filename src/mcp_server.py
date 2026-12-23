@@ -91,7 +91,7 @@ class MCPServer:
 
                 # リクエストをパース
                 request = json.loads(request_line)
-                self.logger.info(f"リクエストを受信しました: {request}")
+                self.logger.info(f"リクエストを受信しました: {str(request)[:160]}")
 
                 # リクエストを処理
                 self._handle_request(request)
@@ -212,7 +212,7 @@ class MCPServer:
         """
         response_json = json.dumps(response)
         print(response_json, flush=True)
-        self.logger.info(f"レスポンスを送信しました: {response_json}")
+        self.logger.info(f"レスポンスを送信しました: {len(response_json)} bytes")
 
     def _get_tools(self) -> List[Dict[str, Any]]:
         """

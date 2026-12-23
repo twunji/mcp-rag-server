@@ -57,6 +57,8 @@ class VectorDatabase:
         """
         try:
             self.connection = psycopg2.connect(**self.connection_params)
+            # 読み取り中心のサーバーなので、SELECT 後に idle in transaction を残さない
+            self.connection.autocommit = True
             self.logger.info("データベースに接続しました")
         except Exception as e:
             self.logger.error(f"データベースへの接続に失敗しました: {str(e)}")
@@ -71,6 +73,31 @@ class VectorDatabase:
             self.connection = None
             self.logger.info("データベースから切断しました")
 
+    def _ensure_connection(self) -> None:
+        """
+        使える接続を保証します。
+
+        接続が無い場合に加え、サーバ側で切断済みの接続を持っている場合も
+        張り直します（再接続しないと壊れた接続を使い続けて失敗し続ける）。
+        """
+        if self.connection is not None:
+            # closed フラグに加え、サーバ側で切れていないかを軽く確認する
+            # （サーバ側で切れた接続は closed=0 のままなので、
+            #  実クエリで初めて気付く＝リクエストを全部失敗させてしまう）
+            try:
+                with self.connection.cursor() as probe:
+                    probe.execute("SELECT 1")
+                self.connection.rollback()
+            except Exception as e:
+                self.logger.warning(f"データベース接続が切断済みのため再接続します: {e}")
+                try:
+                    self.connection.close()
+                except Exception:
+                    pass
+                self.connection = None
+        if not self.connection:
+            self.connect()
+
     def initialize_database(self) -> None:
         """
         データベースを初期化します。
@@ -82,8 +109,7 @@ class VectorDatabase:
         """
         try:
             # 接続がない場合は接続
-            if not self.connection:
-                self.connect()
+            self._ensure_connection()
 
             # カーソルの作成
             cursor = self.connection.cursor()
@@ -112,9 +138,18 @@ class VectorDatabase:
             cursor.execute("""
                 CREATE INDEX IF NOT EXISTS idx_documents_file_path ON documents (file_path);
             """)
-            cursor.execute("""
-                CREATE INDEX IF NOT EXISTS idx_documents_embedding ON documents USING ivfflat (embedding vector_cosine_ops);
-            """)
+            # ベクトル索引（HNSW/IVFFlat）は作らない: 9,500チャンク規模では正確スキャンが
+            # 約50msで、再インデックス直後の HNSW が正解チャンクを top100 から落とす事例を
+            # 実測したため（2026-12-23）。件数が数万を超えたら再検討する。
+            # ハイブリッド検索のキーワード側（ILIKE）を trigram GIN で加速する。
+            # pg_trgm が無い環境でもベクトル検索は動くよう best-effort。
+            try:
+                cursor.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm;")
+                cursor.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_documents_content_trgm ON documents USING gin (content gin_trgm_ops);
+                """)
+            except Exception as e:
+                self.logger.warning(f"pg_trgm 索引を作成できませんでした（キーワード検索は ILIKE スキャンになります）: {e}")
 
             # コミット
             self.connection.commit()
@@ -131,6 +166,22 @@ class VectorDatabase:
             # カーソルを閉じる
             if "cursor" in locals() and cursor:
                 cursor.close()
+
+    def get_existing_content_hashes(self) -> set:
+        """
+        索引済みチャンクの内容 md5 集合を返します。
+
+        Returns:
+            set: md5(content) の集合（索引時の重複挿入を防ぐために使う）
+        """
+        if not self.connection:
+            self.connect()
+        cursor = self.connection.cursor()
+        try:
+            cursor.execute("SELECT DISTINCT md5(content) FROM documents")
+            return {row[0] for row in cursor.fetchall()}
+        finally:
+            cursor.close()
 
     def insert_document(
         self,
@@ -157,8 +208,7 @@ class VectorDatabase:
         """
         try:
             # 接続がない場合は接続
-            if not self.connection:
-                self.connect()
+            self._ensure_connection()
 
             # カーソルの作成
             cursor = self.connection.cursor()
@@ -222,8 +272,7 @@ class VectorDatabase:
 
         try:
             # 接続がない場合は接続
-            if not self.connection:
-                self.connect()
+            self._ensure_connection()
 
             # カーソルの作成
             cursor = self.connection.cursor()
@@ -236,11 +285,14 @@ class VectorDatabase:
                     (doc["document_id"], doc["content"], doc["file_path"], doc["chunk_index"], doc["embedding"], metadata_json)
                 )
 
-            # バッチ挿入
-            cursor.executemany(
+            # バッチ挿入（autocommit では executemany が1行ずつ送られるため execute_values を使う）
+            from psycopg2.extras import execute_values
+
+            execute_values(
+                cursor,
                 """
                 INSERT INTO documents (document_id, content, file_path, chunk_index, embedding, metadata)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                VALUES %s
                 ON CONFLICT (document_id) 
                 DO UPDATE SET 
                     content = EXCLUDED.content,
@@ -249,8 +301,9 @@ class VectorDatabase:
                     embedding = EXCLUDED.embedding,
                     metadata = EXCLUDED.metadata,
                     created_at = CURRENT_TIMESTAMP;
-            """,
+                """,
                 values,
+                page_size=500,
             )
 
             # コミット
@@ -269,13 +322,110 @@ class VectorDatabase:
             if "cursor" in locals() and cursor:
                 cursor.close()
 
-    def search(self, query_embedding: List[float], limit: int = 5) -> List[Dict[str, Any]]:
+    def _decode_metadata(self, metadata_json: Any) -> Dict[str, Any]:
+        if not metadata_json:
+            return {}
+        if isinstance(metadata_json, str):
+            try:
+                return json.loads(metadata_json)
+            except json.JSONDecodeError:
+                return {}
+        return metadata_json
+
+    @staticmethod
+    def _path_filter(path_contains: Optional[str]) -> tuple[str, list]:
+        if not path_contains:
+            return "", []
+        pattern = f"%{path_contains}%"
+        return (
+            " AND (file_path ILIKE %s OR COALESCE(metadata->>'original_file_path','') ILIKE %s)",
+            [pattern, pattern],
+        )
+
+    @staticmethod
+    def _keyword_terms(query: str, max_terms: int = 10) -> List[str]:
+        """CJK は bigram、ASCII は語単位に切ってキーワード検索語を作る。"""
+        import re
+
+        stop = set("はがをにでとものやへからまでよりしてますたるなだい")
+        raw: List[str] = []
+        for seg in re.split(r"[\s、。，．!?！？/]+", query or ""):
+            if not seg:
+                continue
+            for m in re.finditer(r"[0-9A-Za-z_\-\.]{2,}", seg):
+                raw.append(m.group(0))
+            cjk = re.sub(r"[0-9A-Za-z_\-\.]", "", seg)
+            for i in range(len(cjk) - 1):
+                bg = cjk[i : i + 2]
+                if bg[0] in stop or bg[1] in stop:
+                    continue
+                raw.append(bg)
+        seen: List[str] = []
+        lowered: set = set()
+        for t in raw:
+            key = t.lower()
+            if key in lowered:
+                continue
+            lowered.add(key)
+            seen.append(t)
+        return seen[:max_terms]
+
+    def keyword_search(
+        self, query: str, limit: int = 20, path_contains: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """ILIKE ベースのキーワード検索（pg_trgm GIN で加速）。一致語数の多い順。"""
+        terms = self._keyword_terms(query, int(os.getenv("RAG_KEYWORD_MAX_TERMS", "10") or 10))
+        if not terms:
+            return []
+        try:
+            self._ensure_connection()
+            cursor = self.connection.cursor()
+            patterns = [f"%{t}%" for t in terms]
+            score_expr = " + ".join("CASE WHEN content ILIKE %s THEN 1 ELSE 0 END" for _ in terms)
+            where_expr = " OR ".join("content ILIKE %s" for _ in terms)
+            path_sql, path_params = self._path_filter(path_contains)
+            sql = f"""
+                SELECT document_id, content, file_path, chunk_index, metadata,
+                       ({score_expr}) AS keyword_hits
+                FROM documents
+                WHERE ({where_expr}){path_sql}
+                ORDER BY keyword_hits DESC, id ASC
+                LIMIT %s;
+            """
+            params = patterns + patterns + path_params + [limit]
+            cursor.execute(sql, params)
+            results = []
+            for row in cursor.fetchall():
+                document_id, content, file_path, chunk_index, metadata_json, hits = row
+                results.append(
+                    {
+                        "document_id": document_id,
+                        "content": content,
+                        "file_path": file_path,
+                        "chunk_index": chunk_index,
+                        "metadata": self._decode_metadata(metadata_json),
+                        "similarity": None,
+                        "keyword_score": int(hits or 0),
+                    }
+                )
+            return results
+        except Exception as e:
+            self.logger.error(f"キーワード検索中にエラーが発生しました: {str(e)}")
+            raise
+        finally:
+            if "cursor" in locals() and cursor:
+                cursor.close()
+
+    def search(
+        self, query_embedding: List[float], limit: int = 5, path_contains: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
         """
         ベクトル検索を行います。
 
         Args:
             query_embedding: クエリのエンベディング
             limit: 返す結果の数（デフォルト: 5）
+            path_contains: 元パス / 処理済みパスの部分一致フィルタ（任意）
 
         Returns:
             検索結果のリスト（関連度順）
@@ -285,17 +435,14 @@ class VectorDatabase:
         """
         try:
             # 接続がない場合は接続
-            if not self.connection:
-                self.connect()
+            self._ensure_connection()
 
             # カーソルの作成
             cursor = self.connection.cursor()
+            # パラメータバインドで vector にキャスト（SQL 文字列へ埋め込まない）
+            embedding_param = str(list(query_embedding))
+            path_sql, path_params = self._path_filter(path_contains)
 
-            # クエリエンベディングをPostgreSQLの配列構文に変換
-            embedding_str = str(query_embedding)
-            embedding_array = f"ARRAY{embedding_str}::vector"
-
-            # ベクトル検索
             cursor.execute(
                 f"""
                 SELECT
@@ -304,43 +451,29 @@ class VectorDatabase:
                     file_path,
                     chunk_index,
                     metadata,
-                    1 - (embedding <=> {embedding_array}) AS similarity
+                    1 - (embedding <=> %s::vector) AS similarity
                 FROM
                     documents
                 WHERE
-                    embedding IS NOT NULL
+                    embedding IS NOT NULL{path_sql}
                 ORDER BY
-                    embedding <=> {embedding_array}
+                    embedding <=> %s::vector
                 LIMIT %s;
                 """,
-                (limit,),
+                [embedding_param] + path_params + [embedding_param, limit],
             )
 
             # 結果の取得
             results = []
             for row in cursor.fetchall():
                 document_id, content, file_path, chunk_index, metadata_json, similarity = row
-
-                # メタデータをJSONからデコード
-                if metadata_json:
-                    if isinstance(metadata_json, str):
-                        try:
-                            metadata = json.loads(metadata_json)
-                        except json.JSONDecodeError:
-                            metadata = {}
-                    else:
-                        # 既に辞書型の場合はそのまま使用
-                        metadata = metadata_json
-                else:
-                    metadata = {}
-
                 results.append(
                     {
                         "document_id": document_id,
                         "content": content,
                         "file_path": file_path,
                         "chunk_index": chunk_index,
-                        "metadata": metadata,
+                        "metadata": self._decode_metadata(metadata_json),
                         "similarity": similarity,
                     }
                 )
@@ -372,8 +505,7 @@ class VectorDatabase:
         """
         try:
             # 接続がない場合は接続
-            if not self.connection:
-                self.connect()
+            self._ensure_connection()
 
             # カーソルの作成
             cursor = self.connection.cursor()
@@ -421,8 +553,7 @@ class VectorDatabase:
         """
         try:
             # 接続がない場合は接続
-            if not self.connection:
-                self.connect()
+            self._ensure_connection()
 
             # カーソルの作成
             cursor = self.connection.cursor()
@@ -463,8 +594,7 @@ class VectorDatabase:
         """
         try:
             # 接続がない場合は接続
-            if not self.connection:
-                self.connect()
+            self._ensure_connection()
 
             # 削除前のドキュメント数を取得
             count_before_delete = self.get_document_count()
@@ -510,8 +640,7 @@ class VectorDatabase:
         """
         try:
             # 接続がない場合は接続
-            if not self.connection:
-                self.connect()
+            self._ensure_connection()
 
             # カーソルの作成
             cursor = self.connection.cursor()
@@ -549,8 +678,7 @@ class VectorDatabase:
         """
         try:
             # 接続がない場合は接続
-            if not self.connection:
-                self.connect()
+            self._ensure_connection()
 
             # カーソルの作成
             cursor = self.connection.cursor()
@@ -640,8 +768,7 @@ class VectorDatabase:
         """
         try:
             # 接続がない場合は接続
-            if not self.connection:
-                self.connect()
+            self._ensure_connection()
 
             # カーソルの作成
             cursor = self.connection.cursor()

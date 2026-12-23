@@ -47,8 +47,8 @@ def clear_index():
     # RAGサービスの作成
     rag_service = create_rag_service_from_env()
 
-    # 処理済みディレクトリのパス
-    processed_dir = os.environ.get("PROCESSED_DIR", "data/processed")
+    # 処理済みディレクトリのパス（DB の file_path は絶対パスで持つため絶対化する）
+    processed_dir = os.path.abspath(os.environ.get("PROCESSED_DIR", "data/processed"))
 
     # ファイルレジストリの削除
     registry_path = Path(processed_dir) / "file_registry.json"
@@ -73,7 +73,7 @@ def clear_index():
         sys.exit(1)
 
 
-def index_documents(directory_path, chunk_size=500, chunk_overlap=100, incremental=False):
+def index_documents(directory_path, chunk_size=1000, chunk_overlap=200, incremental=False):
     """
     ドキュメントをインデックス化する
 
@@ -106,8 +106,8 @@ def index_documents(directory_path, chunk_size=500, chunk_overlap=100, increment
     # RAGサービスの作成
     rag_service = create_rag_service_from_env()
 
-    # 処理済みディレクトリのパス
-    processed_dir = os.environ.get("PROCESSED_DIR", "data/processed")
+    # 処理済みディレクトリのパス（DB の file_path は絶対パスで持つため絶対化する）
+    processed_dir = os.path.abspath(os.environ.get("PROCESSED_DIR", "data/processed"))
 
     # インデックス化を実行
     if incremental:
@@ -124,7 +124,11 @@ def index_documents(directory_path, chunk_size=500, chunk_overlap=100, increment
         for file in files:
             file_path = os.path.join(root, file)
             ext = os.path.splitext(file_path)[1].lower()
-            if ext in [".md", ".markdown", ".txt", ".pdf", ".ppt", ".pptx", ".doc", ".docx"]:
+            if (
+                ext in [".md", ".markdown", ".txt", ".pdf", ".ppt", ".pptx", ".doc", ".docx"]
+                and not (file.startswith("session_") and os.environ.get("RAG_ALLOW_SESSION") != "1")
+                and not any(part.startswith(".") for part in Path(root).parts)
+            ):
                 total_files += 1
 
     print(f"合計 {total_files} 個のファイルを検索しました...")
@@ -133,7 +137,7 @@ def index_documents(directory_path, chunk_size=500, chunk_overlap=100, increment
     # DocumentProcessorのprocess_directoryメソッドをオーバーライドして進捗を表示
     original_process_directory = rag_service.document_processor.process_directory
 
-    def process_directory_with_progress(source_dir, processed_dir, chunk_size=500, overlap=100, incremental=False):
+    def process_directory_with_progress(source_dir, processed_dir, chunk_size=1000, overlap=200, incremental=False):
         nonlocal processed_files
         results = []
         source_directory = Path(source_dir)
@@ -151,6 +155,11 @@ def index_documents(directory_path, chunk_size=500, chunk_overlap=100, increment
         files = []
         for ext in all_extensions:
             files.extend(list(source_directory.glob(f"**/*{ext}")))
+        # minimal: 生セッションログ(session_*)は RAG 索引から除外（層②の session_search/LCM が担当）。別の除外対象が要るなら prefix を増やす
+        if os.environ.get("RAG_ALLOW_SESSION") != "1":
+            files = [f for f in files if not f.name.startswith("session_")]
+        # minimal: ドットディレクトリ配下（.Trash-1000 等）は索引しない。実体を消しても行が残り死にパスになる（2026-10-07 に252行を削除）
+        files = [f for f in files if not any(part.startswith(".") for part in f.parts)]
 
         logger.info(f"ディレクトリ '{source_dir}' 内に {len(files)} 個のファイルが見つかりました")
 
@@ -182,6 +191,17 @@ def index_documents(directory_path, chunk_size=500, chunk_overlap=100, increment
             # 各ファイルを処理
             for i, file_path in enumerate(files_to_process):
                 try:
+                    # 変更されたファイルは、まず既存のチャンクを消してから入れ直す。
+                    # （差分索引は追加のみだったため、書き換えた文書の旧本文が残り続けていた）
+                    try:
+                        _, _, doc_path = rag_service.document_processor._processed_target(
+                            str(file_path), processed_dir
+                        )
+                        deleted = rag_service.vector_database.delete_by_file_path(str(doc_path))
+                        if deleted:
+                            logger.info(f"旧チャンクを削除: {doc_path} ({deleted}件)")
+                    except Exception as e:
+                        logger.warning(f"旧チャンク削除に失敗（処理は続行）: {e}")
                     file_results = rag_service.document_processor.process_file(
                         str(file_path), processed_dir, chunk_size, overlap
                     )
@@ -201,6 +221,14 @@ def index_documents(directory_path, chunk_size=500, chunk_overlap=100, increment
             # 差分処理でない場合は全てのファイルを処理
             for i, file_path in enumerate(files):
                 try:
+                    # 全件再インデックスでも旧チャンクを先に消す（チャンク数が減った時の残骸防止）
+                    try:
+                        _, _, doc_path = rag_service.document_processor._processed_target(
+                            str(file_path), processed_dir
+                        )
+                        rag_service.vector_database.delete_by_file_path(str(doc_path))
+                    except Exception as e:
+                        logger.warning(f"旧チャンク削除に失敗（処理は続行）: {e}")
                     file_results = rag_service.document_processor.process_file(
                         str(file_path), processed_dir, chunk_size, overlap
                     )
@@ -301,8 +329,8 @@ def main():
         default=os.environ.get("SOURCE_DIR", "./data/source"),
         help="インデックス化するドキュメントが含まれるディレクトリのパス",
     )
-    index_parser.add_argument("--chunk-size", "-s", type=int, default=500, help="チャンクサイズ（文字数）")
-    index_parser.add_argument("--chunk-overlap", "-o", type=int, default=100, help="チャンク間のオーバーラップ（文字数）")
+    index_parser.add_argument("--chunk-size", "-s", type=int, default=1000, help="チャンクサイズ（文字数）")
+    index_parser.add_argument("--chunk-overlap", "-o", type=int, default=200, help="チャンク間のオーバーラップ（文字数）")
     index_parser.add_argument("--incremental", "-i", action="store_true", help="差分のみをインデックス化する")
 
     # countコマンド

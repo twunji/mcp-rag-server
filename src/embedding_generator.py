@@ -44,11 +44,29 @@ class EmbeddingGenerator:
         # モデルの読み込み
         self.logger.info(f"モデル '{self.model_name}' を読み込んでいます...")
         try:
-            self.model = SentenceTransformer(self.model_name)
-            self.logger.info(f"モデル '{self.model_name}' を読み込みました")
+            import torch
+
+            # GPUが利用可能ならCUDA、FP16を使用（メモリ節約のため）
+            self.device = os.getenv("EMBEDDING_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
+            self.logger.info(f"エンベディングモデル '{self.model_name}' を {self.device} で実行します（遅延ロード）")
+            # MCP の接続タイムアウトを避けるため、モデルのロードは初回リクエストまで遅延する
+            self.model = None
         except Exception as e:
-            self.logger.error(f"モデル '{self.model_name}' の読み込みに失敗しました: {str(e)}")
+            self.logger.error(f"エンベディングの初期化に失敗しました: {str(e)}")
             raise
+
+    def _ensure_model(self):
+        """初回利用時にモデルをロードする（GPU ロードに時間がかかるため遅延化）。"""
+        if getattr(self, "model", None) is not None:
+            return
+        import torch
+        self.logger.info(f"モデル '{self.model_name}' を読み込んでいます（遅延）...")
+        if self.device == "cuda":
+            self.model = SentenceTransformer(
+                self.model_name, device=self.device, model_kwargs={"torch_dtype": torch.float16})
+        else:
+            self.model = SentenceTransformer(self.model_name, device=self.device)
+        self.logger.info(f"モデル '{self.model_name}' を読み込みました")
 
     def _add_prefix(self, text: str, prefix: str) -> str:
         """
@@ -86,6 +104,7 @@ class EmbeddingGenerator:
 
         try:
             processed_text = self._add_prefix(text, self.prefix_embedding)
+            self._ensure_model()
             embedding = self.model.encode(processed_text)
             embedding_list = embedding.tolist()
             self.logger.debug(f"テキスト '{text[:50]}...' のエンベディングを生成しました")
@@ -110,7 +129,9 @@ class EmbeddingGenerator:
 
         try:
             processed_texts = [self._add_prefix(text, self.prefix_embedding) for text in texts]
-            embeddings = self.model.encode(processed_texts)
+            # GPUメモリを考慮しつつ、適度なバッチサイズで効率的にエンコード
+            self._ensure_model()
+            embeddings = self.model.encode(processed_texts, batch_size=32, show_progress_bar=True)
             embeddings_list = embeddings.tolist()
             self.logger.info(f"{len(texts)} 個のテキストのエンベディングを生成しました")
             return embeddings_list
@@ -134,6 +155,7 @@ class EmbeddingGenerator:
 
         try:
             processed_query = self._add_prefix(query, self.prefix_query)
+            self._ensure_model()
             embedding = self.model.encode(processed_query)
             embedding_list = embedding.tolist()
             self.logger.debug(f"クエリ '{query}' のエンベディングを生成しました")

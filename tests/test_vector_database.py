@@ -37,8 +37,8 @@ class TestVectorDatabase(unittest.TestCase):
             self.assertEqual(EMBEDDING_DIM, 512)
             self.assertIn("embedding vector(512)", create_table_sql)
 
-            # executeが5回呼ばれることを確認
-            self.assertEqual(mock_cursor.execute.call_count, 5)
+            # execute回数: vector拡張, CREATE TABLE, 2インデックス, pg_trgm拡張, trigramインデックスの6回
+            self.assertEqual(mock_cursor.execute.call_count, 6)
 
     @patch("dotenv.load_dotenv")  # .envの読み込みを無効化
     def test_create_table_with_default_embedding_dim(self, mock_load_dotenv):

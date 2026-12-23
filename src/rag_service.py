@@ -5,9 +5,14 @@ RAGサービスモジュール
 インデックス化と検索の機能を提供します。
 """
 
+import torch
 import os
 import time
+import hashlib
+import json
 import logging
+import threading
+from collections import OrderedDict
 from typing import List, Dict, Any
 
 from .document_processor import DocumentProcessor
@@ -129,9 +134,26 @@ class RAGService:
                             "directory": os.path.dirname(chunk["file_path"]),
                             "original_file_path": chunk.get("original_file_path", ""),
                             "directory_suffix": chunk.get("metadata", {}).get("directory_suffix", ""),
+                            "heading": chunk.get("metadata", {}).get("heading", ""),
                         },
                     }
                 )
+
+            # minimal: 既出の内容ハッシュ（md5）を持つチャンクは挿入しない = 索引時の重複除去。
+            # ミラーや双子ファイルのように「同一内容が別ファイルで再登場」しても二重索引しない。
+            # 限界: 内容が変わったチャンクが別ファイルの既存内容と一致した場合は行が更新されず古い内容が残る（再登場は稀）
+            existing_hashes = self.vector_database.get_existing_content_hashes()
+            seen_hashes = set()
+            unique_documents = []
+            for doc in documents:
+                content_hash = hashlib.md5(doc["content"].encode("utf-8")).hexdigest()
+                if content_hash in existing_hashes or content_hash in seen_hashes:
+                    continue
+                seen_hashes.add(content_hash)
+                unique_documents.append(doc)
+            if len(unique_documents) != len(documents):
+                self.logger.info(f"内容重複 {len(documents) - len(unique_documents)} チャンクをスキップしました")
+            documents = unique_documents
 
             self.vector_database.batch_insert_documents(documents)
             document_count = len(documents)
@@ -152,11 +174,76 @@ class RAGService:
 
             return {"document_count": document_count, "processing_time": processing_time, "success": False, "error": str(e)}
 
-    def search(
-        self, query: str, limit: int = 5, with_context: bool = False, context_size: int = 1, full_document: bool = False
+    # ===== 2026-11-11: クエリ結果キャッシュ（同一クエリの再検索を高速化） =====
+    _CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+    _CACHE_LOCK = threading.Lock()
+
+    def search(self, query: str, limit: int = 5, with_context: bool = False,
+               context_size: int = 1, full_document: bool = False,
+               path: str | None = None, max_per_file: int = 2) -> List[Dict[str, Any]]:
+        """キャッシュ付き検索。同一条件の再検索は TTL 内なら即答する。"""
+        ttl = float(os.getenv("RAG_CACHE_TTL", "300") or 0)
+        key = (query, limit, with_context, context_size, full_document, path or "",
+               max_per_file, os.getenv("RERANK_CANDIDATES", ""), os.getenv("RERANK_TEXT_CHARS", ""),
+               os.getenv("RAG_HYBRID_ENABLED", "1"))
+        if ttl > 0:
+            now = time.time()
+            with self._CACHE_LOCK:
+                hit = self._CACHE.get(key)
+                if hit and now - hit[0] <= ttl:
+                    self._CACHE.move_to_end(key)
+                    self.logger.info(f"cache hit: {query[:40]}")
+                    return [dict(r) for r in hit[1]]
+                if hit:
+                    self._CACHE.pop(key, None)
+        res = self._search_impl(query, limit=limit, with_context=with_context,
+                                context_size=context_size, full_document=full_document,
+                                path=path, max_per_file=max_per_file)
+        if ttl > 0 and res is not None:
+            maxn = int(os.getenv("RAG_CACHE_MAX", "256") or 256)
+            with self._CACHE_LOCK:
+                self._CACHE[key] = (time.time(), [dict(r) for r in res])
+                self._CACHE.move_to_end(key)
+                while len(self._CACHE) > maxn:
+                    self._CACHE.popitem(last=False)
+        return res
+
+    @staticmethod
+    def _annotate_result(r: Dict[str, Any]) -> Dict[str, Any]:
+        md = r.get("metadata") or {}
+        if isinstance(md, str):
+            try:
+                md = json.loads(md)
+            except json.JSONDecodeError:
+                md = {}
+        r["metadata"] = md
+        if not r.get("original_file_path"):
+            r["original_file_path"] = md.get("original_file_path") or ""
+        if not r.get("heading"):
+            r["heading"] = md.get("heading") or ""
+        return r
+
+    @staticmethod
+    def _diversify(rows: list, limit: int, max_per_file: int) -> list:
+        if max_per_file <= 0:
+            return rows[:limit]
+        out, counts = [], {}
+        for r in rows:
+            fp = r.get("file_path") or ""
+            if counts.get(fp, 0) >= max_per_file:
+                continue
+            out.append(r)
+            counts[fp] = counts.get(fp, 0) + 1
+            if len(out) >= limit:
+                break
+        return out
+
+    def _search_impl(
+        self, query: str, limit: int = 5, with_context: bool = False, context_size: int = 1,
+        full_document: bool = False, path: str | None = None, max_per_file: int = 2,
     ) -> List[Dict[str, Any]]:
         """
-        ベクトル検索を行います。
+        ハイブリッド検索（ベクトル + キーワード、RRF 融合）と rerank を行います。
 
         Args:
             query: 検索クエリ
@@ -164,25 +251,70 @@ class RAGService:
             with_context: 前後のチャンクも取得するかどうか（デフォルト: False）
             context_size: 前後に取得するチャンク数（デフォルト: 1）
             full_document: ドキュメント全体を取得するかどうか（デフォルト: False）
+            path: パスの部分一致フィルタ
+            max_per_file: 同一ファイルから返すヒット数の上限（0 = 無制限）
 
         Returns:
             検索結果のリスト（関連度順）
-                - document_id: ドキュメントID
-                - content: コンテンツ
-                - file_path: ファイルパス
-                - similarity: 類似度
-                - metadata: メタデータ
-                - is_context: コンテキストチャンクかどうか（前後のチャンクの場合はTrue）
-                - is_full_document: 全文ドキュメントかどうか（ドキュメント全体の場合はTrue）
         """
         try:
+            t0 = time.time()
             # クエリからエンベディングを生成
             self.logger.info(f"クエリ '{query}' のエンベディングを生成しています...")
             query_embedding = self.embedding_generator.generate_search_embedding(query)
 
-            # ベクトル検索
-            self.logger.info(f"クエリ '{query}' でベクトル検索を実行しています...")
-            results = self.vector_database.search(query_embedding, limit)
+            # ベクトル検索（reranker 有効時は候補を多めに取ってから再順位）
+            _cand = int(os.getenv("RERANK_CANDIDATES", "0") or 0)
+            _fetch = _cand if _cand > limit else limit
+            self.logger.info(f"クエリ '{query}' でベクトル検索を実行しています... (fetch={_fetch})")
+            vec_results = self.vector_database.search(query_embedding, _fetch, path_contains=path)
+            results = vec_results
+
+            # キーワード検索（pg_trgm/ILIKE）を RRF で融合する
+            hybrid = os.getenv("RAG_HYBRID_ENABLED", "1").lower() not in ("0", "false", "off", "no")
+            if hybrid:
+                try:
+                    kw_limit = int(os.getenv("RAG_KEYWORD_CANDIDATES", str(max(20, _fetch))) or 20)
+                    kw_results = self.vector_database.keyword_search(query, kw_limit, path_contains=path)
+                except Exception as e:
+                    self.logger.warning(f"キーワード検索に失敗（ベクトルのみで続行）: {e}")
+                    kw_results = []
+                if kw_results:
+                    k = int(os.getenv("RAG_RRF_K", "60") or 60)
+                    fused: Dict[str, Dict[str, Any]] = {}
+                    for rank, r in enumerate(vec_results):
+                        d = dict(r)
+                        d["rrf_score"] = 1.0 / (k + rank + 1)
+                        d["vector_rank"] = rank + 1
+                        fused[d["document_id"]] = d
+                    for rank, r in enumerate(kw_results):
+                        rr = 1.0 / (k + rank + 1)
+                        did = r["document_id"]
+                        if did in fused:
+                            fused[did]["rrf_score"] += rr
+                            fused[did]["keyword_rank"] = rank + 1
+                            fused[did]["keyword_score"] = r.get("keyword_score")
+                        else:
+                            d = dict(r)
+                            d["rrf_score"] = rr
+                            d["keyword_rank"] = rank + 1
+                            d["similarity"] = None
+                            fused[did] = d
+                    merged = sorted(fused.values(), key=lambda x: x["rrf_score"], reverse=True)
+                    keep = _cand if _cand > limit else max(_fetch, limit)
+                    results = merged[:max(keep, limit)]
+                    self.logger.info(
+                        f"ハイブリッド融合: vec={len(vec_results)} kw={len(kw_results)} merged={len(merged)} keep={len(results)}"
+                    )
+
+            if _cand > limit:
+                pool = min(len(results), max(limit * max(1, max_per_file), limit) * 2)
+                ranked = self._rerank_results(query, results, pool)
+            else:
+                ranked = sorted(results, key=lambda x: x.get("similarity") or 0.0, reverse=True)[: max(limit, 1) * 4]
+            results = self._diversify(ranked, limit, max_per_file)
+            results = [self._annotate_result(dict(r)) for r in results]
+            self.logger.info(f"検索完了: {len(results)} 件 ({int((time.time() - t0) * 1000)} ms)")
 
             # 前後のチャンクも取得する場合
             if with_context and context_size > 0:
@@ -343,3 +475,44 @@ class RAGService:
         except Exception as e:
             self.logger.error(f"ドキュメント数の取得中にエラーが発生しました: {str(e)}")
             raise
+
+    # --- reranker（後段の再順位付け） -------------------------------------
+    _reranker = None
+
+    def _get_reranker(self):
+        if self._reranker is None:
+            from sentence_transformers import CrossEncoder
+            name = os.getenv("RERANK_MODEL", "cl-nagoya/ruri-v3-reranker-310m")
+            dev = os.getenv("RERANK_DEVICE", "cuda")
+            self.logger.info(f"reranker を読み込みます: {name} ({dev})")
+            try:
+                if dev == "cpu":
+                    # CPU で float16 を渡すと演算が極端に遅くなる（2026-11-26 実測: 1クエリで数分）。
+                    # CPU では float32 のまま使う。
+                    self._reranker = CrossEncoder(name, device="cpu")
+                else:
+                    self._reranker = CrossEncoder(name, device=dev, model_kwargs={"torch_dtype": torch.float16})
+            except Exception as e:
+                self.logger.warning(f"reranker の GPU ロードに失敗、CPU にフォールバック: {e}")
+                self._reranker = CrossEncoder(name, device="cpu")
+        return self._reranker
+
+    def _rerank_results(self, query: str, rows: list, limit: int) -> list:
+        """候補を (query, chunk) の cross-encoder スコアで並べ替えて上位 limit 件を返す。"""
+        if not rows:
+            return rows
+        try:
+            ce = self._get_reranker()
+            cap = int(os.getenv("RERANK_TEXT_CHARS", "1200"))
+            pairs = [(query, (r.get("content") or "")[:cap]) for r in rows]
+            scores = ce.predict(pairs, batch_size=int(os.getenv("RERANK_BATCH", "16")))
+            order = sorted(range(len(rows)), key=lambda i: -float(scores[i]))
+            out = []
+            for i in order[:limit]:
+                r = dict(rows[i])
+                r["rerank_score"] = float(scores[i])
+                out.append(r)
+            return out
+        except Exception as e:
+            self.logger.warning(f"rerank 失敗（元の順序を返します）: {e}")
+            return rows[:limit]

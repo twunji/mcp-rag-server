@@ -43,7 +43,10 @@ class TestEmbeddingGenerator(unittest.TestCase):
             self.assertEqual(generator.model_name, "test-model")
             self.assertEqual(generator.prefix_query, "query: ")
             self.assertEqual(generator.prefix_embedding, "passage: ")
-            self.mock_sentence_transformer.assert_called_with("test-model")
+            # 初回リクエストまで遅延ロードされる
+            self.mock_sentence_transformer.assert_not_called()
+            generator._ensure_model()
+            self.assertEqual(self.mock_sentence_transformer.call_args.args[0], "test-model")
 
     def test_initialization_with_defaults(self):
         """環境変数がない場合にデフォルト値が使われることをテスト"""
@@ -51,7 +54,9 @@ class TestEmbeddingGenerator(unittest.TestCase):
         self.assertEqual(generator.model_name, "intfloat/multilingual-e5-large")
         self.assertEqual(generator.prefix_query, "")
         self.assertEqual(generator.prefix_embedding, "")
-        self.mock_sentence_transformer.assert_called_with("intfloat/multilingual-e5-large")
+        self.mock_sentence_transformer.assert_not_called()
+        generator._ensure_model()
+        self.assertEqual(self.mock_sentence_transformer.call_args.args[0], "intfloat/multilingual-e5-large")
 
     def test_add_prefix(self):
         """_add_prefixメソッドのロジックをテスト"""
@@ -75,7 +80,8 @@ class TestEmbeddingGenerator(unittest.TestCase):
         with patch.dict(os.environ, test_env, clear=True):
             generator = EmbeddingGenerator()
             generator.generate_embeddings(["text1", "text2"])
-            self.mock_model_instance.encode.assert_called_with(["passage: text1", "passage: text2"])
+            self.mock_model_instance.encode.assert_called_with(
+                ["passage: text1", "passage: text2"], batch_size=32, show_progress_bar=True)
 
     def test_generate_query_embedding_with_prefix(self):
         """generate_query_embeddingが正しいプレフィックスを使用することをテスト"""
